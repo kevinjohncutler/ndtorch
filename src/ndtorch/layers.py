@@ -451,11 +451,8 @@ def _bn_launch(x):
     return B, C, S, math.ceil(S / chunks), chunks
 
 
-def _batch_norm_metal_forward(x, weight, bias, eps):
-    """Training-mode batch norm on Metal (kernels/batch_norm.metal): one-pass Welford statistics
-    and a fused affine; fp32 statistics for every dtype. Returns y and (4, C) stats
-    [mean, biased var, scale, shift]. Registered as ndtorch::batch_norm_metal (see _ops.py)."""
-    x = x.contiguous()
+def _batch_norm_metal_stats(x, weight, bias, eps):
+    """One-pass Welford statistics of a channels-first x in fp32: (4, C) [mean, biased var, scale, shift]."""
     B, C, S, chunk_len, chunks = _bn_launch(x)
     lib, dt = _metal.library("batch_norm"), _metal.DTYPE_NAME[x.dtype]
     partial = torch.empty(B * C, chunks, 3, device=x.device)
@@ -466,6 +463,16 @@ def _batch_norm_metal_forward(x, weight, bias, eps):
     stats = torch.empty(4, C, device=x.device)
     lib.bn_finalize_stats(partial, w, b, stats, B, C, chunks, float(eps), int(affine),
                           threads=(C, 1, 1), group_size=(min(C, 256), 1, 1))
+    return stats
+
+
+def _batch_norm_metal_forward(x, weight, bias, eps):
+    """Training-mode batch norm on Metal (kernels/batch_norm.metal): the statistics and a fused affine. Returns y
+    and the stats. Registered as ndtorch::batch_norm_metal (see _ops.py)."""
+    x = x.contiguous()
+    stats = _batch_norm_metal_stats(x, weight, bias, eps)
+    (B, C), S = x.shape[:2], x[0, 0].numel()
+    lib, dt = _metal.library("batch_norm"), _metal.DTYPE_NAME[x.dtype]
     y = torch.empty_like(x)
     getattr(lib, f"bn_affine_{dt}")(x, stats[2], stats[3], y, S, C, threads=(S, B * C, 1), group_size=(min(256, S), 1, 1))
     _metal.commit()

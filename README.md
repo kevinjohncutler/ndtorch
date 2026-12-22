@@ -43,6 +43,9 @@ There are matching layers: `ConvNd`, `BatchNormNd`, `MaxPoolNd`, and `UpsampleNe
 `convert(model)` switches the model's convolution, batch-norm, and nearest-upsampling layers. Weights, `state_dict` keys,
 and `isinstance` checks stay the same, and `convert(model, undo=True)` switches back.
 
+`fuse(model)` runs each `nn.Sequential(BatchNorm, ReLU, Conv)` with reflect padding as one operation in training, for models
+trained without `torch.compile`. On an M5 Max, Omnipose's U-Net trains 1 to 7% faster with it. Compiling gains more.
+
 ## Speed
 
 One training step of [Omnipose](https://github.com/kevinjohncutler/omnipose)'s U-Net, compared with stock PyTorch at the
