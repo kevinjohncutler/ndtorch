@@ -22,8 +22,10 @@ pip install ndtorch          # Apple GPUs and CPU
 pip install "ndtorch[cuda]"  # NVIDIA GPUs
 ```
 
-It needs PyTorch 2.10 or newer. The package named `torchnd` is a different project. Use it if you need complex numbers,
-transposed convolution in any dimension, or exact adjoints.
+It needs PyTorch 2.10 or newer. On Macs, the fast convolution kernels need macOS 26; older versions use PyTorch's.
+
+The package named `torchnd` is a different project. Use it if you need complex numbers, transposed convolution in any
+dimension, or exact adjoints.
 
 ## What is in it
 

@@ -244,6 +244,27 @@ def test_cudnn_disabled_keeps_every_pass_on_pytorch():
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple GPU")
+@pytest.mark.parametrize("nd,k", [(3, 3), (3, 1), (4, 3)])
+def test_macs_without_tensor_ops_use_pytorch(nd, k, monkeypatch):
+    """Older macOS versions and virtual machines cannot build the tensor-operation kernels."""
+    from ndtorch import _metal
+    monkeypatch.setattr(_metal, "tensor_ops", lambda: False)
+    monkeypatch.setattr(_metal, "library", lambda name: pytest.fail(f"built {name}"))
+    cv.conv_plan.cache_clear()
+    try:
+        x, w = (t.requires_grad_() for t in make(nd, 6, 10, k))
+        y = ndtorch.conv_nd(x, w, None, 1, k // 2)
+        g = torch.randn_like(y)
+        dx, dw = torch.autograd.grad(y, (x, w), g)
+        c = lambda t: t.detach().cpu().double()
+        size, p, d = x.shape[2:], (k // 2,) * nd, (1,) * nd
+        assert rel(dx, cv.input_grad_torch(c(g), c(w), size, p, d)) < 1e-4
+        assert rel(dw, cv.weight_grad_torch(c(x), c(g), (k,) * nd, p, d)) < 1e-4
+    finally:
+        cv.conv_plan.cache_clear()
+
+
+@pytest.mark.skipif(not (torch.backends.mps.is_available() and cv._metal.tensor_ops()), reason="needs Metal tensor operations")
 def test_apple_gpu_weight_grad_never_rests_on_bmm():
     """Apple's bmm varied from run to run inside training steps, so 3D plans use the Metal kernel."""
     from ndtorch import conv as C

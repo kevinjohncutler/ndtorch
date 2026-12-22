@@ -13,7 +13,8 @@ TOL = {torch.float32: 1e-5, torch.float16: 2e-3}
 # (batch, C, O, spatial size, padding): odd sizes, 1 and 2 input channels, padding 0 and 1
 SHAPES = [(2, 1, 5, (7, 8, 10), 1), (1, 2, 9, (9, 9, 11), 0), (2, 8, 16, (6, 7, 9), 1),
           (1, 16, 24, (9, 10, 11), 0), (1, 32, 40, (7, 9, 8), 1)]
-ALGORITHMS = ["auto", "direct", "smm", "mpp"]
+needs_tensor_ops = pytest.mark.skipif(not _metal.tensor_ops(), reason="needs Metal tensor operations (macOS 26)")
+ALGORITHMS = ["auto", "direct", "smm", pytest.param("mpp", marks=needs_tensor_ops)]
 
 
 def rel(a, b):
@@ -28,8 +29,9 @@ def make(B, C, O, size, seed):
     return x, w, torch.randn(O, generator=g)
 
 
-@pytest.mark.parametrize("shape,dtype,algorithm,with_bias",
-                         list(itertools.product(SHAPES, list(TOL), ALGORITHMS, [True, False])))
+@pytest.mark.parametrize("with_bias", [True, False])
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+@pytest.mark.parametrize("shape,dtype", list(itertools.product(SHAPES, list(TOL))))
 def test_matches_float64(shape, dtype, algorithm, with_bias):
     B, C, O, size, p = shape
     x, w, b = make(B, C, O, size, seed=C + O)
@@ -44,6 +46,7 @@ def test_matches_float64(shape, dtype, algorithm, with_bias):
     assert torch.equal(y, cv.conv3d_forward_metal(xm, wm, bm, p, algorithm=algorithm))
 
 
+@needs_tensor_ops
 def test_weight_cache_follows_in_place_updates():
     x, w, _ = make(1, 32, 32, (6, 6, 6), seed=1)
     xm, wm = x.to("mps"), w.to("mps")

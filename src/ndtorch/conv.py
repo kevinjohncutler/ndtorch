@@ -295,7 +295,7 @@ def conv3d_algorithm(C, O):
     """The "auto" choice, from M1 Ultra measurements (see the module comment above)."""
     if C <= 4 or (C <= 16 and O <= 8):
         return "direct"
-    return "smm" if C <= 16 else "mpp"
+    return "smm" if C <= 16 or not _metal.tensor_ops() else "mpp"
 
 
 def conv3d_forward_metal(x, weight, bias=None, padding=0, *, algorithm="auto", tile=None, cache_weight=True):
@@ -456,8 +456,8 @@ _INT32 = 2 ** 31 - 1
 
 
 def _on_metal(*tensors):
-    return _metal.available() and all(t.device.type == "mps" and t.dtype in _metal.DTYPE_NAME
-                                      and t.dtype == tensors[0].dtype for t in tensors)
+    return (all(t.device.type == "mps" and t.dtype in _metal.DTYPE_NAME and t.dtype == tensors[0].dtype
+                for t in tensors) and _metal.tensor_ops())
 
 
 def _transposed_padding_ok(weight, padding, dilation):
@@ -610,7 +610,7 @@ class ConvSpec:
     @property
     def metal_ready(self):
         geo = self.geometry
-        return (self.device == "mps" and _metal.available() and self.dtype in _metal.DTYPE_NAME
+        return (self.device == "mps" and _metal.tensor_ops() and self.dtype in _metal.DTYPE_NAME
                 and max(geo.x_len * max(self.c_in, self.c_out), geo.positions * max(self.c_in, self.c_out)) <= _INT32)
 
 

@@ -22,6 +22,24 @@ def library(name: str):
 
 
 @functools.cache
+def tensor_ops() -> bool:
+    """Whether this Mac can build the kernels that use Metal's tensor operations (shifted_conv, conv3d_forward).
+
+    They need macOS 26 and a GPU driver that supports them; virtual machines may not. Building one of each kind
+    is the only reliable check. Without them the convolution rules fall back to PyTorch's kernels.
+    """
+    if not available():
+        return False
+    try:
+        shifted = library("shifted_conv")
+        return all(getattr(lib, name) is not None for lib, name in (
+            (shifted, "shifted_forward_float_32x128_4"), (shifted, "shifted_wgrad_float_32x32_4"),
+            (library("conv3d_forward"), "conv3d_mpp_float_32x8x8_2_nobias")))
+    except Exception:   # a compiler or driver error: RuntimeError, or SyntaxError from the Metal compiler
+        return False
+
+
+@functools.cache
 def gpu_cores() -> int:
     try:
         return int(torch._C._mps_get_core_count())
