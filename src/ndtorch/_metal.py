@@ -1,0 +1,60 @@
+"""Compile and cache ndtorch's Metal kernels (runtime-compiled: no build step)."""
+from __future__ import annotations
+
+import atexit
+import functools
+import subprocess
+from importlib.resources import files
+
+import torch
+
+DTYPE_NAME = {torch.float32: "float", torch.float16: "half", torch.bfloat16: "bfloat"}
+
+
+def available() -> bool:
+    return torch.backends.mps.is_available() and hasattr(torch.mps, "compile_shader")
+
+
+@functools.cache
+def library(name: str):
+    """The compiled kernels/<name>.metal library."""
+    return torch.mps.compile_shader(files("ndtorch.kernels").joinpath(f"{name}.metal").read_text())
+
+
+@functools.cache
+def gpu_cores() -> int:
+    try:
+        return int(torch._C._mps_get_core_count())
+    except Exception:
+        try:
+            out = subprocess.check_output(["system_profiler", "SPDisplaysDataType"], text=True, timeout=10)
+            return int(next(l for l in out.splitlines() if "Total Number of Cores" in l).split(":")[1])
+        except Exception:
+            return 32
+
+
+_EVENT = None
+
+
+def commit():
+    """Hand the queued work to the GPU now.
+
+    PyTorch commits its MPS command buffer as its own ops are issued, but kernels launched through
+    torch.mps.compile_shader do not, so a run of them makes the whole step queue up while the GPU
+    idles (measured: a 2D UNet step with every BatchNorm on Metal took 210 ms instead of 192 ms).
+    Recording an event commits the buffer without waiting for it.
+    """
+    global _EVENT
+    if _EVENT is None:
+        _EVENT = torch.mps.Event()
+    _EVENT.record()
+
+
+@atexit.register
+def _release_event():
+    global _EVENT
+    _EVENT = None
+
+
+def int32(values, device) -> torch.Tensor:
+    return torch.tensor(list(values), dtype=torch.int32, device=device)
