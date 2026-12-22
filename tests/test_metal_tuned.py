@@ -130,6 +130,20 @@ def test_tune_covers_a_training_step(monkeypatch):
     assert all(r["saved"] for r in tune.tune_mac(layers, ["exact"], log=None))
 
 
+@pytest.mark.parametrize("mode", ["zeros", "reflect"])
+def test_converted_layer_uses_the_saved_plan_without_gradients(mode, monkeypatch):
+    m = ndtorch.convert(torch.nn.Conv3d(2, 8, 3, padding=1, padding_mode=mode)).to("mps")
+    x = torch.randn(2, 2, 12, 12, 12, device="mps")
+    calls, impl = [], conv.conv_forward.impls["metal_direct"]
+    monkeypatch.setitem(conv.conv_forward.impls, "metal_direct", (lambda *a: calls.append(1) or impl[0](*a), *impl[1:]))
+    pad, size = (1, 12) if mode == "zeros" else (0, 14)
+    key = mt.problem_key(x.dtype, (2, 2, *(size,) * 3), m.weight.shape, (pad,) * 3, D)
+    _saved.write(mt.TABLE.path(), mt.TABLE.device(0), {key: {"plan": ["metal_direct", "torch", "metal"]}})
+    with torch.no_grad():
+        y = m(x)
+    assert calls and torch.equal(y, m(x).detach()) and len(calls) == 2
+
+
 # ------------------------------------------------------------------------------------------
 SHAPES = [(2, 1, 5, (7, 8, 10), 1), (1, 2, 9, (9, 9, 11), 0), (2, 4, 16, (6, 7, 9), 1)]     # batch, C, O, size, padding
 

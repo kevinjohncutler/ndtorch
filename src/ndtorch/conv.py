@@ -625,6 +625,10 @@ def conv_nd(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     if _FORCED:
         plan = tuple(_FORCED.get(op.name, name) for op, name in zip(_PASSES, plan))
     if plan == TORCH_PLAN:
+        if device == "mps" and nd == 2:
+            # PyTorch's weight gradient is up to 50x slower on a channels-last input or output (8x32x224x224 on an M5
+            # Max: 31 against 1.2 ms in fp32, 60 against 1.1 in fp16). Reordering costs 0.5 ms; plain tensors pass as is.
+            x, weight = _plain(x), _plain(weight)
         if cl:      # PyTorch picks the order from the tensors; a one-channel input with a 1x1 filter looks channel-first
             from .cudnn_tuned import to_channels_last
             return _cl_out(forward_torch(to_channels_last(x), to_channels_last(weight), bias, padding, dilation))
@@ -634,6 +638,16 @@ def conv_nd(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
             return _apply(x.to(dtype), weight.to(dtype), None if bias is None else bias.to(dtype),
                           padding, dilation, plan, cl)
     return _apply(x, weight, bias, padding, dilation, plan, cl)
+
+
+def _plain(t):
+    """t in channels-first order. A 1x1 filter or a one-channel image is contiguous in both orders, but PyTorch still
+    reads its strides and would carry channels-last on into the gradients, so those are rewritten too."""
+    t = t.contiguous()
+    if torch.compiler.is_compiling():   # strides may be symbolic there, and the compiler lays out gradients itself
+        return t
+    plain = t.stride(1) == math.prod(t.shape[2:]) and t.stride(-1) == 1
+    return t if plain else t.reshape(-1).reshape(t.shape)
 
 
 def channels_last(x, weight=None) -> bool:
@@ -660,12 +674,20 @@ def _known_forward(x, weight, bias, padding, dilation):
     """No-gradient forward through a known measured plan, in the autocast dtype if autocast is on."""
     from . import cudnn_tuned, metal_tuned
     device = x.device.type
-    tuned = cudnn_tuned if device == "cuda" else metal_tuned
-    if torch.is_autocast_enabled(device):
-        dt = torch.get_autocast_dtype(device)
-        with torch.autocast(device, enabled=False):
-            return tuned.forward_if_known(x.to(dt), weight.to(dt), None if bias is None else bias.to(dt), padding, dilation)
-    return tuned.forward_if_known(x, weight, bias, padding, dilation)
+    autocast = torch.is_autocast_enabled(device)
+    dt = torch.get_autocast_dtype(device) if autocast else x.dtype
+    if device == "cuda":
+        run = cudnn_tuned.forward_if_known
+    elif not autocast and weight.dtype != dt:
+        return None         # PyTorch reports the mismatch
+    else:                   # looked up before anything is converted: most layers have no kernel of their own here
+        run = metal_tuned.known_forward(dt, x.shape, weight.shape, padding, dilation)
+        if run is None:
+            return None
+    if not autocast:
+        return run(x, weight, bias, padding, dilation)
+    with torch.autocast(device, enabled=False):
+        return run(x.to(dt), weight.to(dt), None if bias is None else bias.to(dt), padding, dilation)
 
 
 def _dense(t, plan, cl=False):

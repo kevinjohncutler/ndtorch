@@ -74,9 +74,10 @@ tensors. `BatchNormNd` avoids the faulty kernel, and `bench/repro_mps_var.py` re
 
 ## Getting the most speed
 
-- **Use channels-last with mixed precision, and only then.** cuDNN's fp16 kernels read that layout. On an RTX 5060 Ti a
-  full training step is 1.30x faster in 2D and 1.47x in 3D. In exact fp32 it is slower: 0.82x and 0.54x. Convert the
-  model with `model.to(memory_format=...)` and each input with `ndtorch.to_channels_last`.
+- **Use channels-last with mixed precision on NVIDIA GPUs, and only then.** cuDNN's fp16 kernels read that layout. On an
+  RTX 5060 Ti a full training step is 1.30x faster in 2D and 1.47x in 3D. In exact fp32 it is slower: 0.82x and 0.54x.
+  Convert the model with `model.to(memory_format=...)` and each input with `ndtorch.to_channels_last`. On Macs, keep
+  PyTorch's default order.
 - **Capture the step as a CUDA graph** if the CPU is the bottleneck, which is common in 2D with mixed precision. On an RTX
   4090 this took a step from 73.6 to 47.9 ms.
 - **With `torch.compile`, pass `options={"layout_optimization": False}`.** Otherwise it moves 2D inference to

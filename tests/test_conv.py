@@ -269,3 +269,17 @@ def test_macs_without_tensor_ops_use_pytorch(nd, k, monkeypatch):
         assert rel(dw, cv.weight_grad_torch(c(x), c(g), (k,) * nd, p, d)) < 1e-4
     finally:
         cv.conv_plan.cache_clear()
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="PyTorch's slow case is on Macs")
+def test_channels_last_training_on_macs_uses_plain_order():
+    """PyTorch's weight gradient is tens of times slower on channels-last tensors there."""
+    x = torch.randn(2, 4, 12, 13, device="mps", requires_grad=True)
+    w = torch.randn(6, 4, 3, 3, device="mps", requires_grad=True)
+    want = torch.autograd.grad(ndtorch.conv_nd(x, w, padding=1).square().sum(), (x, w))
+    xl = x.detach().to(memory_format=torch.channels_last).requires_grad_()
+    wl = w.detach().to(memory_format=torch.channels_last).requires_grad_()
+    y = ndtorch.conv_nd(xl, wl, padding=1)
+    assert y.is_contiguous()
+    for a, b in zip(torch.autograd.grad(y.square().sum(), (xl, wl)), want):
+        assert torch.allclose(a, b, rtol=1e-5, atol=1e-5)

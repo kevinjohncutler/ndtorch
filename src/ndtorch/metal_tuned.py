@@ -152,20 +152,20 @@ def _time_ms(run, enough=0.002):
 _FORWARD: dict = {}     # (dtype, shapes, padding, dilation) -> the forward of the saved plan, or None
 
 
-def forward_if_known(x, weight, bias, padding, dilation):
-    """The forward a gradient pass would run, if this problem has a saved plan; otherwise None and the caller runs
-    PyTorch's. Never measures, so inference on new sizes costs nothing, and a model gives the same numbers with and
-    without gradients."""
-    if x.dim() < 5 or x.dtype != weight.dtype or x.dtype not in _DTYPES or torch.compiler.is_compiling():
+def known_forward(dtype, x_shape, w_shape, padding, dilation):
+    """The forward kernel a gradient pass would run in this dtype, if this problem has a saved plan and the kernel is
+    not PyTorch's; otherwise None. Never measures, so inference on new sizes costs nothing, and a model gives the same
+    numbers with and without gradients."""
+    if len(x_shape) < 5 or dtype not in _DTYPES or torch.compiler.is_compiling():
         return None
-    hot = (x.dtype, x.shape, weight.shape, padding, dilation)
+    hot = (dtype, x_shape, w_shape, padding, dilation)
     try:
-        run = _FORWARD[hot]
+        return _FORWARD[hot]
     except KeyError:
         found = TABLE.find(0, problem_key(*hot)) if _metal.tensor_ops() else []
         names = [e["plan"][0] for e in found if _runnable(e["plan"])][:1]
         run = _FORWARD[hot] = _ops()[0].impls[names[0]][0] if names and names[0] != "torch" else None
-    return None if run is None else run(x, weight, bias, padding, dilation)
+        return run
 
 
 def clear():

@@ -475,7 +475,7 @@ def _batch_norm_metal_forward(x, weight, bias, eps):
 def _batch_norm_metal_backward(g, x, stats, eps):
     """Backward of _batch_norm_metal_forward: one reduction pass and one fused elementwise pass.
     Returns dx and fp32 (dweight, dbias)."""
-    g = g.contiguous()
+    g, x = g.contiguous(), x.contiguous()
     B, C, S, chunk_len, chunks = _bn_launch(x)
     lib, dt = _metal.library("batch_norm"), _metal.DTYPE_NAME[x.dtype]
     partial = torch.empty(B * C, chunks, 2, device=x.device)
@@ -494,7 +494,8 @@ def _batch_norm_metal_backward(g, x, stats, eps):
 def _batch_norm_metal(x, weight, bias, eps):
     """(y, mean, var) through the ndtorch::batch_norm_metal custom op."""
     from . import _ops
-    y, stats = _ops.batch_norm_metal(x, weight, bias, float(eps), _ops.CODE)
+    # The kernels read and write channels-first. Convert here, where autograd sees it, so the backward pass gets the same x.
+    y, stats = _ops.batch_norm_metal(x.contiguous(), weight, bias, float(eps), _ops.CODE)
     return y, stats[0], stats[1]
 
 
@@ -574,10 +575,10 @@ class _ConvMixin:
     def _conv_forward(self, input, weight, bias):
         if isinstance(self.padding, str) or not planned(input, weight):
             # 'same' / 'valid' padding, or a pass nothing is differentiated through (inference, a
-            # no-gradient pass in training): PyTorch's layer as it is, at PyTorch's cost, unless on
-            # CUDA a measured cuDNN plan is already known for this exact shape (cudnn_tuned)
-            if input.is_cuda and not isinstance(self.padding, str):
-                y = self._known_cudnn_forward(input, weight, bias)
+            # no-gradient pass in training): PyTorch's layer as it is, at PyTorch's cost, unless a
+            # measured plan is already known for this exact shape (cudnn_tuned, metal_tuned)
+            if (input.is_cuda or input.is_mps) and not isinstance(self.padding, str):
+                y = self._known_forward(input, weight, bias)
                 if y is not None:
                     return y
             return super()._conv_forward(input, weight, bias)
@@ -586,24 +587,24 @@ class _ConvMixin:
             return conv_nd(x, weight, bias, self.stride, 0, self.dilation, self.groups)
         return conv_nd(input, weight, bias, self.stride, self.padding, self.dilation, self.groups)
 
-    def _known_cudnn_forward(self, input, weight, bias):
+    def _known_forward(self, input, weight, bias):
         # Under torch.compile the no-gradient forward is PyTorch's convolution (forward_if_known never
         # answers while compiling). Return before touching cudnn-frontend: its nanobind calls break the
         # graph, which split the network into one Dynamo frame per layer, hit the recompile limit, and
         # left some layers compiled and others eager depending on what an earlier model had compiled.
-        if self.groups != 1 or any(v != 1 for v in self.stride) or input.dim() - 2 > 3:
+        if self.groups != 1 or any(v != 1 for v in self.stride) or (input.is_mps and input.dim() < 5):
             return None
         if torch.compiler.is_compiling():
-            return self._known_cudnn_forward_traced(input, weight, bias)
+            return self._known_cudnn_forward_traced(input, weight, bias) if input.is_cuda else None
         from . import conv, cudnn_tuned
-        if not cudnn_tuned.available():
+        if input.is_cuda and not cudnn_tuned.available():
             return None
         if self.padding_mode != "zeros":
             x = F.pad(input, self._reversed_padding_repeated_twice, mode=self.padding_mode)
             padding = (0,) * (input.dim() - 2)
         else:
             x, padding = input, tuple(self.padding)
-        y = conv._known_forward(cudnn_tuned, x, weight, bias, padding, tuple(self.dilation))
+        y = conv._known_forward(x, weight, bias, padding, tuple(self.dilation))
         if y is None and x is not input:      # already padded: finish with PyTorch's convolution
             return conv.forward_torch(x, weight, bias, padding, tuple(self.dilation))
         return y
