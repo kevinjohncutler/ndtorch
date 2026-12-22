@@ -41,10 +41,17 @@ These PyTorch operations can give different gradients from one run to the next. 
 | Operation | Where | Replacement |
 |---|---|---|
 | Reflect and replicate padding | CUDA | Border values are added in rounds that never touch an element twice |
-| Nearest upsampling | Apple GPUs in 3D, and CUDA under `torch.compile` | A sum over each block |
+| Nearest upsampling | Apple GPUs in 3D, and all GPUs under `torch.compile` | A sum over each block |
 | Reading values at repeated positions | All GPUs | `take_nd` adds in 64-bit integers, where order does not matter |
 
 Compiled and uncompiled runs each repeat, but they do not match each other.
+
+## Compiling
+
+PyTorch saves compiled code on disk, but not for a model that contains custom autograd functions. While compiling, ndtorch
+therefore uses registered operators with their own gradients (`src/ndtorch/_ops.py`). From the second run on, a compiled 3D
+U-Net starts in 2 to 3 seconds instead of 7 to 11 on NVIDIA GPUs. Each operator carries a fingerprint of ndtorch's code, so a
+new version never reuses saved code from an old one.
 
 On an M5 Max (macOS 27.2.1, PyTorch 2.14.1), PyTorch's variance and batch norm sometimes return wrong values for large 3D
 tensors. `BatchNormNd` avoids the faulty kernel, and `bench/repro_mps_var.py` reproduces the problem.

@@ -208,8 +208,8 @@ def _grid_sample_metal_backward(grad_out, x, grid, mode, padding_mode, align_cor
 
 
 def _grid_sample_metal(x, grid, mode, padding_mode, align_corners):
-    from . import _ops  # noqa: F401  (registers the ops)
-    return torch.ops.ndtorch.grid_sample_metal(x, grid, mode, padding_mode, bool(align_corners))
+    from . import _ops
+    return torch.ops.ndtorch.grid_sample_metal(x, grid, mode, padding_mode, bool(align_corners), _ops.CODE)
 
 
 def _metal_ok(x, grid, mode, padding_mode, align_corners):

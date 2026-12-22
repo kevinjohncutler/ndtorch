@@ -663,8 +663,21 @@ def _run(op_name, impl, *args, cl=False):
     return custom(impl, *args[:2], *tail)
 
 
+def conv_backward(grad_out, x, weight, padding, dilation, plan, cl, needs):
+    """(dx, dweight, dbias) by the planned implementations; `needs` says which of the three are wanted."""
+    dx = dw = db = None
+    if needs[0]:
+        dx = _run("input_grad", plan[1], grad_out, weight, tuple(x.shape[2:]), padding, dilation, cl=cl)
+    if needs[1]:
+        dw = _run("weight_grad", plan[2], x, grad_out, tuple(weight.shape[2:]), padding, dilation, cl=cl)
+    if needs[2]:
+        db = grad_out.sum((0, *range(2, grad_out.dim())))
+    return dx, dw, db
+
+
 class _ConvNd(torch.autograd.Function):
-    """Used only when the plan includes a ndtorch implementation; otherwise conv_nd calls PyTorch."""
+    """Used only when the plan includes a ndtorch implementation; otherwise conv_nd calls PyTorch.
+    Under torch.compile the ndtorch::conv operator takes its place (_ops.py)."""
 
     @staticmethod
     def forward(ctx, x, weight, bias, padding, dilation, plan, cl=False):
@@ -683,17 +696,21 @@ class _ConvNd(torch.autograd.Function):
         x, weight = ctx.saved_tensors
         padding, dilation, has_bias, plan, cl = ctx.conf
         grad_out = _dense(grad_out, plan, cl)
-        dx = dw = db = None
-        if ctx.needs_input_grad[0]:
-            dx = _run("input_grad", plan[1], grad_out, weight, tuple(x.shape[2:]), padding, dilation, cl=cl)
-        if ctx.needs_input_grad[1]:
-            dw = _run("weight_grad", plan[2], x, grad_out, tuple(weight.shape[2:]), padding, dilation, cl=cl)
-        if has_bias and ctx.needs_input_grad[2]:
-            db = grad_out.sum((0, *range(2, grad_out.dim())))
-        return dx, dw, db, None, None, None, None
+        needs = (*ctx.needs_input_grad[:2], has_bias and ctx.needs_input_grad[2])
+        return (*conv_backward(grad_out, x, weight, padding, dilation, plan, cl, needs), None, None, None, None)
 
     # ndtorch's kernels record no graph, so a second derivative through them would silently be zero
     _backward_once = staticmethod(torch.autograd.function.once_differentiable(_backward.__func__))
+
+
+def _apply(x, weight, bias, padding, dilation, plan, cl):
+    x, weight = _dense(x, plan, cl), _dense(weight, plan, cl)
+    if not torch.compiler.is_compiling():
+        return _ConvNd.apply(x, weight, bias, padding, dilation, plan, cl)
+    if cl:      # compiled channels-last passes are all PyTorch's (_run), so this is PyTorch's convolution
+        return _cl_out(forward_torch(x, weight, bias, padding, dilation))
+    from . import _ops
+    return _ops.conv(",".join(plan), x, weight, bias, list(padding), list(dilation), _ops.CODE)
 
 
 def _cudnn_flags():
@@ -775,9 +792,9 @@ def conv_nd(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         return forward_torch(x, weight, bias, padding, dilation)   # native ops; autocast applies itself
     if autocast:  # our kernels run in the autocast dtype, as PyTorch's convolutions do
         with torch.autocast(device, enabled=False):
-            return _ConvNd.apply(_dense(x.to(dtype), plan, cl), _dense(weight.to(dtype), plan, cl),
-                                 None if bias is None else bias.to(dtype), padding, dilation, plan, cl)
-    return _ConvNd.apply(_dense(x, plan, cl), _dense(weight, plan, cl), bias, padding, dilation, plan, cl)
+            return _apply(x.to(dtype), weight.to(dtype), None if bias is None else bias.to(dtype),
+                          padding, dilation, plan, cl)
+    return _apply(x, weight, bias, padding, dilation, plan, cl)
 
 
 def channels_last(x, weight=None) -> bool:

@@ -241,10 +241,11 @@ def upsample_nearest(x, scale_factor):
         from .cudnn_tuned import is_channels_last
         if is_channels_last(x):
             return "cl_rows"          # PyTorch's 3D nearest upsampling is channels-first only (2D has NHWC kernels)
+    if torch.compiler.is_compiling() and x.requires_grad and (_mps(x) or x.is_cuda and _reproducible()):
+        # torch.compile turns PyTorch's backward into a scatter of racing adds; this one's is a sum over each block
+        return "generic"
     if _mps(x) and _spatial(x) >= 3 and x.requires_grad:
         return "pooled"               # PyTorch's 3D backward varies run to run on Apple GPUs; M5 0.74-2x
-    if x.is_cuda and x.requires_grad and _reproducible() and torch.compiler.is_compiling():
-        return "pooled"               # torch.compile turns PyTorch's backward into a scatter of racing adds
     if _spatial(x) <= 3:
         return "torch"
     if x.device.type == "cuda" and _platform.cuda_capability(x.device)[0] >= 7:

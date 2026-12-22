@@ -230,6 +230,9 @@ class _PadAdjoint(torch.autograd.Function):
 
 
 def _pad_ordered(x, pads, mode):
+    if torch.compiler.is_compiling():      # an operator, because the compile cache skips graphs with autograd Functions
+        from . import _ops
+        return _ops.pad(x, [v for p in pads for v in p], mode, _ops.CODE)
     return _PadOrdered.apply(x, pads, mode)
 
 
@@ -490,8 +493,8 @@ def _batch_norm_metal_backward(g, x, stats, eps):
 
 def _batch_norm_metal(x, weight, bias, eps):
     """(y, mean, var) through the ndtorch::batch_norm_metal custom op."""
-    from . import _ops  # noqa: F401  (registers the ops)
-    y, stats = torch.ops.ndtorch.batch_norm_metal(x, weight, bias, float(eps))
+    from . import _ops
+    y, stats = _ops.batch_norm_metal(x, weight, bias, float(eps), _ops.CODE)
     return y, stats[0], stats[1]
 
 
