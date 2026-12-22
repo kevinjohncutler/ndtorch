@@ -71,6 +71,20 @@ def test_compiled_step_is_cached_and_matches_eager(nd, mode, bias, amp):
     assert_close(first, eager, 5e-2 if amp else 1e-4)
 
 
+@pytest.mark.skipif(DEV != "cuda", reason="channels-last plans are for NVIDIA GPUs")
+@pytest.mark.parametrize("nd,amp", [(2, True), (3, True), (3, False)])
+def test_channels_last(nd, amp):
+    """Compiled channels-last convolutions run the measured cuDNN plans, as eager ones do."""
+    order = torch.channels_last if nd == 2 else torch.channels_last_3d
+    net = small_net(nd).to(memory_format=order)
+    x = ndtorch.to_channels_last(torch.randn(2, 2, *(10,) * nd, device=DEV))
+    eager = step(net, net, x, amp)
+    first, _ = compiled_step(net, x, amp=amp)
+    second, hit = compiled_step(net, x, amp=amp)
+    assert hit and all(torch.equal(a, b) for a, b in zip(first, second))
+    assert_close(first, eager, 5e-2 if amp else 1e-4)
+
+
 def test_other_versions_of_the_code_do_not_share_entries(monkeypatch):
     net, x = small_net(3), torch.randn(2, 2, 10, 10, 10, device=DEV)
     first, hit = compiled_step(net, x)

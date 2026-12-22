@@ -26,42 +26,60 @@ CODE = hashlib.sha256(b"".join(files("ndtorch").joinpath(f).read_bytes()
 
 
 # ------------------------------------------------------------------------------------------
-# Convolution passes. `impl` names an implementation of the matching dispatch.Op.
+# Convolution passes. `impl` names an implementation of the matching dispatch.Op, or CL: the measured cuDNN plan of a
+# channels-last convolution, whose result is channels-last too.
+CL = "cudnn_channels_last"
+
+
+def _call(op, impl, *args):
+    if impl != CL:
+        return op.impls[impl][0](*args).contiguous()
+    from . import cudnn_tuned as ct
+    fn = {"conv_forward": ct.forward, "conv_input_grad": ct.input_grad, "conv_weight_grad": ct.weight_grad}[op.name]
+    return ct.to_channels_last(fn(*(ct.to_channels_last(a) if isinstance(a, Tensor) and a.dim() > 1 else a for a in args),
+                                  cl=True))
+
+
+def _new(like, impl, *shape):
+    order = {4: torch.channels_last, 5: torch.channels_last_3d}[len(shape)] if impl == CL else torch.contiguous_format
+    return torch.empty(shape, dtype=like.dtype, device=like.device, memory_format=order)
+
+
 @torch.library.custom_op("ndtorch::conv_forward", mutates_args=())
 def conv_forward(impl: str, x: Tensor, weight: Tensor, bias: Optional[Tensor],
                  padding: list[int], dilation: list[int]) -> Tensor:
     from .conv import conv_forward as op
-    return op.impls[impl][0](x, weight, bias, tuple(padding), tuple(dilation)).contiguous()
+    return _call(op, impl, x, weight, bias, tuple(padding), tuple(dilation))
 
 
 @conv_forward.register_fake
 def _(impl, x, weight, bias, padding, dilation):
     out = [s + 2 * p - d * (k - 1) for s, p, d, k in zip(x.shape[2:], padding, dilation, weight.shape[2:])]
-    return x.new_empty(x.shape[0], weight.shape[0], *out)
+    return _new(x, impl, x.shape[0], weight.shape[0], *out)
 
 
 @torch.library.custom_op("ndtorch::conv_input_grad", mutates_args=())
 def conv_input_grad(impl: str, grad_out: Tensor, weight: Tensor, in_size: list[int],
                     padding: list[int], dilation: list[int]) -> Tensor:
     from .conv import conv_input_grad as op
-    return op.impls[impl][0](grad_out, weight, tuple(in_size), tuple(padding), tuple(dilation)).contiguous()
+    return _call(op, impl, grad_out, weight, tuple(in_size), tuple(padding), tuple(dilation))
 
 
 @conv_input_grad.register_fake
 def _(impl, grad_out, weight, in_size, padding, dilation):
-    return grad_out.new_empty(grad_out.shape[0], weight.shape[1], *in_size)
+    return _new(grad_out, impl, grad_out.shape[0], weight.shape[1], *in_size)
 
 
 @torch.library.custom_op("ndtorch::conv_weight_grad", mutates_args=())
 def conv_weight_grad(impl: str, x: Tensor, grad_out: Tensor, kernel_size: list[int],
                      padding: list[int], dilation: list[int]) -> Tensor:
     from .conv import conv_weight_grad as op
-    return op.impls[impl][0](x, grad_out, tuple(kernel_size), tuple(padding), tuple(dilation)).contiguous()
+    return _call(op, impl, x, grad_out, tuple(kernel_size), tuple(padding), tuple(dilation))
 
 
 @conv_weight_grad.register_fake
 def _(impl, x, grad_out, kernel_size, padding, dilation):
-    return x.new_empty(grad_out.shape[1], x.shape[1], *kernel_size)
+    return _new(x, impl, grad_out.shape[1], x.shape[1], *kernel_size)
 
 
 # A planned convolution as one operator with its own gradient. PyTorch's compile cache skips every graph that holds a
@@ -71,13 +89,13 @@ def _(impl, x, grad_out, kernel_size, padding, dilation):
 def conv(plan: str, x: Tensor, weight: Tensor, bias: Optional[Tensor], padding: list[int], dilation: list[int],
          code: str) -> Tensor:
     from .conv import conv_forward as op
-    return op.impls[plan.split(",")[0]][0](x, weight, bias, tuple(padding), tuple(dilation)).contiguous()
+    return _call(op, plan.split(",")[0], x, weight, bias, tuple(padding), tuple(dilation))
 
 
 @conv.register_fake
 def _(plan, x, weight, bias, padding, dilation, code):
     out = [s + 2 * p - d * (k - 1) for s, p, d, k in zip(x.shape[2:], padding, dilation, weight.shape[2:])]
-    return x.new_empty(x.shape[0], weight.shape[0], *out)
+    return _new(x, plan, x.shape[0], weight.shape[0], *out)
 
 
 def _conv_setup(ctx, inputs, output):
@@ -87,11 +105,14 @@ def _conv_setup(ctx, inputs, output):
 
 
 def _conv_backward(ctx, grad_out):
-    from .conv import conv_backward
+    from .conv import CUDNN_PLAN, conv_backward
     x, weight = ctx.saved_tensors
     padding, dilation, has_bias, plan = ctx.conf
+    cl = plan == (CL,)
+    if not cl:
+        grad_out = grad_out.contiguous()
     _, need_x, need_w, need_b, *_ = ctx.needs_input_grad
-    return (None, *conv_backward(grad_out.contiguous(), x, weight, padding, dilation, plan, False,
+    return (None, *conv_backward(grad_out, x, weight, padding, dilation, CUDNN_PLAN if cl else plan, cl,
                                  (need_x, need_w, has_bias and need_b)), None, None, None)
 
 

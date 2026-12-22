@@ -644,7 +644,12 @@ def _run(op_name, impl, *args, cl=False):
         impl = "torch"   # a forced implementation that does not apply to this layer
     if cl:
         # channels-last: measured cuDNN plans in that order, else PyTorch's pass (which keeps the order)
-        if impl == "cudnn" and not torch.compiler.is_compiling():
+        if impl == "cudnn" and torch.compiler.is_compiling():
+            from . import _ops
+            custom = {"forward": _ops.conv_forward, "input_grad": _ops.conv_input_grad,
+                      "weight_grad": _ops.conv_weight_grad}[op_name]
+            return custom(_ops.CL, *args[:2], *(list(v) if isinstance(v, tuple) else v for v in args[2:]))
+        if impl == "cudnn":
             from . import cudnn_tuned
             fn = {"forward": cudnn_tuned.forward, "input_grad": cudnn_tuned.input_grad,
                   "weight_grad": cudnn_tuned.weight_grad}[op_name]
@@ -707,10 +712,10 @@ def _apply(x, weight, bias, padding, dilation, plan, cl):
     x, weight = _dense(x, plan, cl), _dense(weight, plan, cl)
     if not torch.compiler.is_compiling():
         return _ConvNd.apply(x, weight, bias, padding, dilation, plan, cl)
-    if cl:      # compiled channels-last passes are all PyTorch's (_run), so this is PyTorch's convolution
+    if cl and plan != CUDNN_PLAN:
         return _cl_out(forward_torch(x, weight, bias, padding, dilation))
     from . import _ops
-    return _ops.conv(",".join(plan), x, weight, bias, list(padding), list(dilation), _ops.CODE)
+    return _ops.conv(_ops.CL if cl else ",".join(plan), x, weight, bias, list(padding), list(dilation), _ops.CODE)
 
 
 def _cudnn_flags():
