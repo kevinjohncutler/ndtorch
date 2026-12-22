@@ -1,7 +1,7 @@
-"""Measure the fastest cuDNN plan for each convolution pass of a network on this GPU, before first use.
+"""Measure the fastest kernel for each convolution pass of a network on this GPU, before first use.
 
 Without this, ndtorch measures each new layer shape the first time it runs (about a second per
-pass) and saves the choice; this does the same for a whole network up front. See ndtorch.cudnn_tuned.
+pass) and saves the choice; this does the same for a whole network up front. See ndtorch.cudnn_tuned (NVIDIA) and ndtorch.metal_tuned (Apple).
 
     python -m ndtorch.tune                                  # Omnipose's 2D and 3D U-Net, exact fp32
     python -m ndtorch.tune --modes exact,tf32,fp16 --dims 2 --batch 16 --size 256
@@ -18,7 +18,10 @@ import time
 
 import torch
 
+from . import _metal, _platform
 from . import cudnn_tuned as ct
+from . import metal_tuned as mt
+from .conv import ConvSpec
 
 DEFAULTS = {2: dict(batch=8, size=224), 3: dict(batch=4, size=64)}   # Omnipose's training crops
 MODE_DTYPE = {"exact": torch.float32, "tf32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
@@ -98,13 +101,25 @@ def tune_layers(layers, modes=("exact",), *, device=0, force=False, deterministi
     return rows
 
 
-def export(path, device=0, keys=None):
-    """Copy this GPU's saved choices (all, or only `keys`) into a shipped table file."""
-    entries = ct._user(device)
-    if keys is not None:
-        entries = {k: v for k, v in entries.items() if k in keys}
-    ct._write_entries(path, ct._device_key(device), entries)
-    return len(entries)
+def tune_mac(layers, modes=("exact",), *, force=False, log=print):
+    """Measure (or load) the plan of every 3D and 4D layer in every mode on this Mac. Returns one row per layer."""
+    rows = []
+    for mode in modes:
+        for x_shape, w_shape, _ in layers:
+            nd = len(x_shape) - 2
+            spec = ConvSpec("mps", (_platform.apple_generation(),), MODE_DTYPE[mode], x_shape[0], x_shape[1], w_shape[0],
+                            tuple(x_shape[2:]), tuple(w_shape[2:]), (0,) * nd, (1,) * nd)
+            if not mt.eligible(spec):
+                continue
+            t0, key = time.perf_counter(), mt.key_of(spec)
+            saved = bool(mt.TABLE.find(0, key)) and not force
+            mt.plan(spec, force=force)
+            entry = (mt.TABLE.find(0, key) or [{}])[0]
+            rows.append(dict(key=key, mode=mode, saved=saved, seconds=time.perf_counter() - t0, **entry))
+            if log and entry:
+                log(f"  {key:52} {sum(entry['default_ms']):8.2f} -> {sum(entry['ms']):8.2f} ms  {'  '.join(entry['plan'])}", flush=True)
+        torch.mps.empty_cache()
+    return rows
 
 
 def main(argv=None):
@@ -124,18 +139,32 @@ def main(argv=None):
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--json", metavar="PATH", help="write every row as JSON")
     a = ap.parse_args(argv)
-    if not ct.available():
-        print("ndtorch.tune: no CUDA GPU or no cudnn-frontend (pip install nvidia-cudnn-frontend); nothing to do.")
+    mac = _metal.available() and _metal.tensor_ops()
+    if not mac and not ct.available():
+        print("ndtorch.tune: nothing to do. It needs an NVIDIA GPU with cudnn-frontend (pip install nvidia-cudnn-frontend), "
+              "or an Apple GPU with macOS 26.")
         return 0
     log = None if a.quiet else print
     t0 = time.perf_counter()
-    print(f"ndtorch.tune: {ct._device_key(a.device)}; cache {ct.cache_path()}", flush=True)
+    table = mt.TABLE if mac else ct.TABLE
+    print(f"ndtorch.tune: {table.device(a.device)}; cache {table.path()}", flush=True)
     rows = []
     for dim in map(int, a.dims.split(",")):
         d = DEFAULTS[dim]
         layers = omnipose_layers(dim, a.batch or d["batch"], a.size or d["size"], nchan=a.nchan, nclasses=a.nclasses)
+        if mac:
+            rows += tune_mac(layers, a.modes.split(","), force=a.force, log=log)
+            continue
         rows += tune_layers(layers, a.modes.split(","), device=a.device, force=a.force,
                             deterministic=not a.nondeterministic, log=log, channels_last=a.channels_last)
+    if a.export:
+        n = table.export(a.export, a.device, {r["key"] for r in rows})
+        print(f"ndtorch.tune: wrote {n} choices to {a.export}")
+    if mac:
+        default, best = (sum(sum(r.get(k, ())) for r in rows) for k in ("default_ms", "ms"))
+        print(f"ndtorch.tune: {len(rows)} layers ({sum(r['saved'] for r in rows)} already saved) in {time.perf_counter() - t0:.0f} s; "
+              f"all passes once: {default:.1f} -> {best:.1f} ms")
+        return 0
     measured = [r for r in rows if not r["saved"]]
     faster = [r for r in rows if r.get("plan")]
     triton = [r for r in faster if "triton" in r["plan"]]
@@ -145,9 +174,6 @@ def main(argv=None):
           f"in {time.perf_counter() - t0:.0f} s; a measured plan beats the default on {len(faster)} "
           f"({len(triton)} Triton, {len(faster) - len(triton)} cuDNN); "
           f"all passes once: {base:.1f} -> {best:.1f} ms ({base / best if best else 1:.2f}x)")
-    if a.export:
-        n = export(a.export, a.device, {r["key"] for r in rows})
-        print(f"ndtorch.tune: wrote {n} choices to {a.export}")
     if a.json:
         with open(a.json, "w") as f:
             json.dump({"device": ct.device_info(a.device), "rows": rows}, f, indent=1, default=str)

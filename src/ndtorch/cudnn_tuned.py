@@ -36,19 +36,18 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import json
 import logging
 import os
 import statistics
 import sys
-import tempfile
 import threading
 from math import prod
 
 import torch
 
+from ._saved import Table, tuning_allowed
+
 PASSES = ("forward", "input_grad", "weight_grad")
-_SHIPPED = os.path.join(os.path.dirname(__file__), "data", "cudnn_plans.json")
 _TOLERANCE = {"exact": 1e-4, "tf32": 2e-2, "fp16": 2e-2, "bf16": 1e-1}   # relative to the baseline's result
 _LOCK = threading.Lock()
 
@@ -127,14 +126,9 @@ def device_info(index: int) -> dict:
             "cudnn": cudnn.backend_version() if cudnn else None}
 
 
-def _device_key(index):
+def _gpu(index):
     d = device_info(index)
-    return f"{d['gpu']} sm_{d['capability'][0]}{d['capability'][1]} cudnn {d['cudnn']}"
-
-
-def _gpu_prefix(index):
-    d = device_info(index)
-    return f"{d['gpu']} sm_{d['capability'][0]}{d['capability'][1]} "
+    return f"{d['gpu']} sm_{d['capability'][0]}{d['capability'][1]}"
 
 
 def problem_key(pass_, mode, det, a_shape, b_shape, padding, dilation, cl=False):
@@ -147,62 +141,7 @@ def problem_key(pass_, mode, det, a_shape, b_shape, padding, dilation, cl=False)
             f"p{','.join(map(str, padding))} d{','.join(map(str, dilation))}" + (" cl" if cl else ""))
 
 
-def cache_dir() -> str:
-    if os.environ.get("NDTORCH_CACHE_DIR"):
-        return os.environ["NDTORCH_CACHE_DIR"]
-    if sys.platform == "win32":
-        root = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
-    elif sys.platform == "darwin":
-        root = os.path.expanduser("~/Library/Caches")
-    else:
-        root = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
-    return os.path.join(root, "ndtorch")
-
-
-def cache_path() -> str:
-    return os.path.join(cache_dir(), "cudnn_plans.json")
-
-
-def _read(path):
-    try:
-        with open(path) as f:
-            data = json.load(f)
-        return data.get("devices", {}) if data.get("version") == 1 else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _write_entries(path, device_key, entries: dict):
-    """Merge entries into the file at path (re-read first, so concurrent processes keep each other's)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    devices = _read(path)
-    devices.setdefault(device_key, {}).update(entries)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
-    with os.fdopen(fd, "w") as f:
-        json.dump({"version": 1, "devices": devices}, f, indent=0, sort_keys=True)
-    os.replace(tmp, path)
-
-
-_USER: dict = {}      # device index -> {problem key: entry}, loaded once
-_SHIPPED_FOR: dict = {}
-
-
-def _user(index):
-    if index not in _USER:
-        _USER[index] = dict(_read(cache_path()).get(_device_key(index), {}))
-    return _USER[index]
-
-
-def _shipped(index):
-    """Shipped entries for this GPU model: the same cuDNN version first, then any other."""
-    if index not in _SHIPPED_FOR:
-        merged = {}
-        devices = _read(_SHIPPED)
-        exact, prefix = _device_key(index), _gpu_prefix(index)
-        for key in sorted((k for k in devices if k.startswith(prefix)), key=lambda k: k == exact):
-            merged.update(devices[key])
-        _SHIPPED_FOR[index] = merged
-    return _SHIPPED_FOR[index]
+TABLE = Table("cudnn_plans.json", _gpu, lambda index: f"cudnn {device_info(index)['cudnn']}")
 
 
 def kernels(pass_, mode, cl=False) -> int:
@@ -217,19 +156,11 @@ def lookup(index, key, *, stale_ok=False):
     against an older candidate set (unless stale_ok and nothing current exists)."""
     pass_, mode = key.split()[:2]
     want = kernels(pass_, mode)
-    found = [e for e in (_user(index).get(key), _shipped(index).get(key)) if e is not None]
+    found = TABLE.find(index, key)
     for e in found:
         if e.get("kernels", 1) >= want:
             return e
     return found[0] if found and stale_ok else None
-
-
-def save(index, key, entry):
-    _user(index)[key] = entry
-    try:
-        _write_entries(cache_path(), _device_key(index), {key: entry})
-    except OSError:
-        pass   # a read-only home: keep the choice for this process
 
 
 # ------------------------------------------------------------------------------------------
@@ -599,10 +530,6 @@ def _measure(index, pass_, dtype, mode, det, a_shape, b_shape, padding, dilation
 _RUNNERS: dict = {}     # (index, dtype, problem key) -> _Runner, or None for the baseline
 
 
-def tuning_allowed() -> bool:
-    return os.environ.get("NDTORCH_TUNE", "1") != "0"
-
-
 def resolve(index, pass_, dtype, a_shape, b_shape, padding, dilation, baseline, *, force=False, may_measure=True,
             cl=False):
     """The runner for this problem (None = run the baseline), measuring if there is no saved choice."""
@@ -630,7 +557,7 @@ def resolve(index, pass_, dtype, a_shape, b_shape, padding, dilation, baseline, 
                 except Exception as exc:     # measured but cannot be rebuilt by engine and knobs: keep the baseline
                     entry.update(plan=None, ms=entry["baseline_ms"], rebuild_error=f"{type(exc).__name__}: {str(exc)[:120]}")
             if not entry.get("retry"):
-                save(index, key, entry)
+                TABLE.save(index, key, entry)
         # Cache only a final choice. A stale entry (older candidate set) or a miss found without measuring
         # (may_measure=False, from forward_if_known) would otherwise stop a later gradient pass from measuring.
         current = entry is not None and entry.get("kernels", 1) >= kernels(pass_, mode, cl)
@@ -756,7 +683,7 @@ def forward_if_known(x, weight, bias, padding, dilation):
 
 def clear():
     """Forget every built plan and loaded table in this process (the files stay)."""
-    _CALL.clear(); _RUNNERS.clear(); _BOUND.clear(); _USER.clear(); _SHIPPED_FOR.clear(); _KNOWN_MISS.clear()
+    _CALL.clear(); _RUNNERS.clear(); _BOUND.clear(); TABLE.clear(); _KNOWN_MISS.clear()
     _NOGRAD_CALL.clear(); _WORKSPACE.clear()
 
 

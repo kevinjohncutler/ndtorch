@@ -9,14 +9,19 @@ import torch
 
 
 @functools.cache
+def apple_chip() -> str:
+    """The chip's name, such as "Apple M1 Ultra"."""
+    try:
+        return subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+    except Exception:
+        return "Apple GPU"
+
+
+@functools.cache
 def apple_generation() -> int:
     """M-series generation (1 for M1 ... 5 for M5); 0 if unknown."""
-    try:
-        brand = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True)
-        m = re.search(r"Apple M(\d+)", brand)
-        return int(m.group(1)) if m else 0
-    except Exception:
-        return 0
+    m = re.search(r"Apple M(\d+)", apple_chip())
+    return int(m.group(1)) if m else 0
 
 
 @functools.cache
@@ -50,8 +55,5 @@ def describe() -> str:
     if torch.cuda.is_available():
         return f"{torch.cuda.get_device_name(0)} (sm_{''.join(map(str, _cuda_capability(0)))})"
     if torch.backends.mps.is_available():
-        try:
-            return subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
-        except Exception:
-            return "Apple GPU"
+        return apple_chip()
     return "CPU"

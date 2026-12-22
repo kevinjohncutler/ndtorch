@@ -1,8 +1,9 @@
-"""Operations with several implementations and a fixed rule that picks one.
+"""Operations with several implementations and a rule that picks one.
 
 An `Op` maps implementation names to (function, eligible). Which one runs is decided by the
 op's rule in `ndtorch.rules`: a cheap function of the arguments and the hardware, written from
-benchmarks on every platform we test (bench/sweep.py). Nothing is timed at run time.
+benchmarks on every platform we test (bench/sweep.py). Only convolution times its kernels, once per shape
+(cudnn_tuned, metal_tuned).
 
 `force(op_name, impl)` pins an implementation, for benchmarks and tests.
 """

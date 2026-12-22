@@ -4,7 +4,7 @@
 
 Each operation has several implementations, PyTorch's own among them. A fixed rule in `src/ndtorch/rules.py` picks one from
 the shape, precision, and hardware. The rules come from timings by `bench/sweep.py`, and nothing is timed at run time.
-Convolution on NVIDIA GPUs is the exception, described below.
+Convolution is the exception: its kernels are measured, as described below.
 
 When the rule picks PyTorch for all three passes of a convolution (forward, input gradient, and weight gradient), `conv_nd`
 is simply PyTorch's convolution, with no wrapper around it.
@@ -22,17 +22,33 @@ offset from the output position, in any number of dimensions, so a convolution i
 Nothing is rearranged and there are no bounds checks. The input gradient is the forward pass with the kernel flipped and
 transposed. On chips with matrix units (M5), the products run on them.
 
+A first layer has one or a few input channels, too few for matrix products to pay off. In 3D it has a forward kernel of its
+own, which reads PyTorch's layout directly: 0.5 ms against 4.0 ms on an M5 Max, and 1.2 ms against 9.8 ms on an M1 Ultra
+(1 to 32 channels, 64³, batch 4, fp32).
+
+## Measured kernels on Apple GPUs
+
+For each 3D and 4D convolution, ndtorch times every kernel that can run each pass, PyTorch's included. Another kernel
+replaces the default only if it is 5% faster twice and gives the same result to the precision in use. In 1D and 2D PyTorch's
+kernels were the fastest, or within noise, on both Macs we measured, so nothing is timed there.
+
+The display and other programs share the GPU and disturb single timings, so the kernels take turns and each one's best time
+counts. In three separate runs on two Macs in everyday use, 235 of 240 choices were the same every time.
+
 ## Measured kernels on NVIDIA GPUs
 
 In deterministic mode PyTorch runs the first kernel cuDNN suggests, which is often not the fastest deterministic one. With
 `nvidia-cudnn-frontend` installed, ndtorch times every deterministic cuDNN kernel for each layer, plus its own Triton
 kernel for fp32. It keeps the fastest if that beats the default by 3% and gives the same result to the precision in use.
 
-Choices are looked up in the user cache, then in the tables that come with the package, and measured only if neither has
-them. They match by exact shape, because a kernel that wins at batch 8 can lose at batch 32. Inference never measures.
-
 The Triton kernel matters most in exact fp32 in 3D, where cuDNN cannot use tensor cores. On an RTX 5060 Ti it takes 27.9 ms
 for all the forward passes of a 3D U-Net, against 59.8 ms for cuDNN's best.
+
+## Where choices are saved
+
+Choices are looked up in the user cache, then in the tables that come with the package, and measured only if neither has
+them. They match by exact shape, because a kernel that wins at batch 8 can lose at batch 32. Inference never measures. It
+uses the choice made in training if there is one.
 
 ## Reproducibility
 

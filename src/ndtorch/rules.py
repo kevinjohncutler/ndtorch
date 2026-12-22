@@ -40,21 +40,7 @@ def _no_bf16_hardware(t) -> bool:
 
 # ------------------------------------------------------------------------------------------
 # Convolution: one plan for all three passes, decided at forward time from a ConvSpec.
-# Architectures where the Triton weight gradient was measured faster END TO END (a whole
-# training step). Unmeasured architectures use PyTorch: parity by construction.
-_TRITON_WGRAD_FP32: set = set()     # candidate (7, 5): kernel-level 1.14-1.33x on the TITAN RTX
-_TRITON_WGRAD_K1_FP16: set = set()  # candidate (7, 5): kernel-level 4.7x at 32->4 ch 64^3
-
-
-def _triton_wgrad(spec) -> bool:
-    if spec.device != "cuda" or not _platform.has_triton():
-        return False
-    if spec.dtype == torch.float16 and all(k == 1 for k in spec.kernel_size):
-        return spec.arch in _TRITON_WGRAD_K1_FP16
-    return (spec.dtype == torch.float32 and spec.arch in _TRITON_WGRAD_FP32 and 2 <= spec.nd <= 3
-            and spec.c_in >= 16 and not torch.backends.cuda.matmul.allow_tf32)
-
-
+# Unmeasured NVIDIA architectures use PyTorch: parity by construction.
 def _same_wgrad(spec) -> bool:
     """cuDNN's deterministic weight gradient picks a slow algorithm for Omnipose's
     reflect-pad-then-convolve layers (padding=0 on a padded input); the same layer posed with
@@ -140,40 +126,26 @@ def _triton_rows_wgrad(spec) -> bool:
 
 def conv_plan(spec):
     """(forward, input_grad, weight_grad) for a stride-1, ungrouped convolution."""
-    # Forward: PyTorch's (cuDNN; Apple's MPP conv kernels) was fastest on every platform and shape
-    # measured, 2D to 4D (4D = sum of 3D convolutions). conv_nd relies on this: without a gradient
-    # it calls PyTorch directly and skips the plan (tests/test_conv.py pins it).
+    # The default: what runs where nothing is measured (NDTORCH_TUNE=0, 1D, and 2D on Macs), and what a measured
+    # choice has to beat (cudnn_tuned, metal_tuned).
     forward = "torch"
 
     input_grad = "torch"
     if _flipped_dgrad_cuda(spec):
         input_grad = "torch_flipped"
-    if spec.device == "mps" and spec.nd >= 3:
-        if all(k == 1 for k in spec.kernel_size) and spec.metal_ready:
-            input_grad = "metal"          # M1: 2.06 vs 2.13 ms fp32, 1.68 vs 2.18 bf16 (32->4, 64^3)
-        elif spec.transposed_padding_ok:
-            input_grad = "torch_flipped"  # M1: 2.2-3.6x over PyTorch's input grad in 3D, 1.0x in 4D
+    if spec.device == "mps" and spec.nd >= 3 and spec.transposed_padding_ok:
+        input_grad = "torch_flipped"      # over a 3D U-Net's layers on M1 and M5: median 2.5x over PyTorch's
     # CUDA: PyTorch, except the measured cases in _flipped_dgrad_cuda.
 
     weight_grad = "torch"
-    if _triton_wgrad(spec):
-        weight_grad = "triton"
-    elif _same_wgrad(spec):
+    if _same_wgrad(spec):
         weight_grad = "torch_same"
     elif _triton_wgrad_fp32_3d(spec):
         weight_grad = "triton"
     elif _triton_rows_wgrad(spec):
         weight_grad = "triton_rows"
     elif spec.device == "mps" and spec.nd >= 3 and spec.metal_ready:
-        # "shifted" (Apple's bmm) is never planned: inside a training step its result varied from
-        # run to run on the M1 (alone it repeats), and the Metal kernel, which sums in a fixed
-        # order, is within 5 ms of it everywhere: 1 -> 32 ch 4x64^3 M1 14.5 vs 9.8 ms, M5 13.1 vs
-        # 14.1; 1x1x1 64 -> 32 ch 4x64^3 M1 5.8 vs 6.2, M5 10.3 vs 13.1; PyTorch's take 135-170 ms.
-        if spec.dtype == torch.bfloat16 and spec.arch[0] < 5 and spec.c_out >= 128:
-            weight_grad = "torch"         # M1 has no bf16 hardware: 2.88 (torch) vs 3.78 ms at 256 ch
-        else:
-            weight_grad = "metal"         # M1: 1.05-12x over PyTorch in 3D and 4D
-    # 2D on MPS: PyTorch 2-2.5x faster than ours (M1). CUDA: cuDNN unless Triton was verified.
+        weight_grad = "metal"             # the same layers: median 2.9x (M1) and 4.2x (M5) over PyTorch's
     return forward, input_grad, weight_grad
 
 

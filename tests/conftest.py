@@ -1,5 +1,11 @@
+import os
+import tempfile
+
 import pytest
 import torch
+
+# Choices measured by tests stay out of the user's cache.
+os.environ.setdefault("NDTORCH_CACHE_DIR", tempfile.mkdtemp(prefix="ndtorch-tests-"))
 
 
 @pytest.fixture(autouse=True)

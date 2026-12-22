@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from ndtorch import conv, cudnn_tuned as ct, triton_forward as tf
+from ndtorch import _saved, conv, cudnn_tuned as ct, triton_forward as tf
 
 pytestmark = pytest.mark.skipif(not (torch.cuda.is_available() and tf._has_triton()), reason="needs CUDA and Triton")
 
@@ -53,7 +53,7 @@ def test_repeatable():
 @pytest.fixture
 def private_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("NDTORCH_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setattr(ct, "_SHIPPED", str(tmp_path / "shipped.json"))
+    monkeypatch.setattr(ct.TABLE, "shipped_path", str(tmp_path / "shipped.json"))
     c = torch.backends.cudnn
     saved = (c.deterministic, c.benchmark, c.allow_tf32)
     c.deterministic, c.benchmark, c.allow_tf32 = True, False, False
@@ -72,7 +72,7 @@ def test_saved_triton_plan_is_used(private_cache):
     keys = {p: ct.problem_key(p, "exact", True, a, b, (0,) * 3, (1,) * 3) for p, a, b in
             (("forward", x.shape, w.shape), ("input_grad", (2, 16, 16, 16, 16), w.shape))}
     entry = {"plan": {"triton": list(cfg)}, "ms": 1.0, "baseline_ms": 2.0, "kernels": 2}
-    ct._write_entries(ct.cache_path(), ct._device_key(0), {k: entry for k in keys.values()})
+    _saved.write(ct.TABLE.path(), ct.TABLE.device(0), {k: entry for k in keys.values()})
     measured = []
     orig = ct.measure
     ct.measure = lambda *a, **k: measured.append(a[1]) or orig(*a, **k)
@@ -93,7 +93,7 @@ def test_measuring_considers_triton(private_cache):
     x = torch.randn(2, 32, 26, 26, 26, device="cuda", requires_grad=True)
     w = torch.randn(32, 32, 3, 3, 3, device="cuda", requires_grad=True)
     conv.conv_nd(x, w).sum().backward()
-    with open(ct.cache_path()) as f:
+    with open(ct.TABLE.path()) as f:
         (entries,) = json.load(f)["devices"].values()
     fwd = next(e for k, e in entries.items() if k.startswith("forward"))
     assert fwd["triton_configs"] == len(tf.candidates(32))
@@ -105,7 +105,7 @@ def test_entry_from_older_candidate_set_is_measured_again(private_cache, monkeyp
     x = torch.randn(2, 8, 12, 12, 12, device="cuda")
     w = torch.randn(8, 8, 3, 3, 3, device="cuda")
     key = ct.problem_key("forward", "exact", True, x.shape, w.shape, (0,) * 3, (1,) * 3)
-    ct._write_entries(ct.cache_path(), ct._device_key(0), {key: {"plan": None, "ms": 1.0, "baseline_ms": 1.0}})
+    _saved.write(ct.TABLE.path(), ct.TABLE.device(0), {key: {"plan": None, "ms": 1.0, "baseline_ms": 1.0}})
     measured = []
     orig = ct.measure
     monkeypatch.setattr(ct, "measure", lambda *a, **k: measured.append(a[1]) or orig(*a, **k))

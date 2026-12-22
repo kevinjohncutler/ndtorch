@@ -60,11 +60,12 @@ Capturing the step as a CUDA graph removes that cost and makes it 1.33x faster t
 On Apple GPUs the largest gain is the weight gradient of 3D convolution (32 channels, 64³, batch 4, fp32): 75 to 12 ms
 on an M5 Max, and 163 to 29 ms on an M1 Ultra.
 
-## First use on NVIDIA GPUs
+## First use
 
 The best kernel depends on the GPU, so ndtorch times the candidates the first time it trains with a new layer shape. That
-takes about a second per layer and pass, once, and the choice is saved. Results for Omnipose's U-Net on the three GPUs
-above are included.
+happens once, and the choice is saved. It takes about a second per layer and pass on NVIDIA GPUs, and about a second per
+layer on Macs, in 3D and 4D only. Results for Omnipose's U-Net are included for the three GPUs above, the M1 Ultra, and
+the M5 Max.
 
 ```bash
 python -m ndtorch.tune   # measure Omnipose's U-Net ahead of time
@@ -73,7 +74,7 @@ python -m ndtorch.tune   # measure Omnipose's U-Net ahead of time
 | Variable | Effect |
 |---|---|
 | `NDTORCH_TUNE=0` | Never measure; use saved choices or the defaults |
-| `NDTORCH_CUDNN=0` | Turn measured kernels off |
+| `NDTORCH_CUDNN=0` | Turn measured kernels off on NVIDIA GPUs |
 | `NDTORCH_CACHE_DIR` | Where choices are saved |
 
 ## Reproducibility

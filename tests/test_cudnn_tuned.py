@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from ndtorch import conv, cudnn_tuned as ct, tune
+from ndtorch import _saved, conv, cudnn_tuned as ct, tune
 
 pytestmark = pytest.mark.skipif(not ct.available(), reason="needs CUDA and cudnn-frontend")
 
@@ -17,7 +17,7 @@ TOL = {"exact": 2e-5, "tf32": 5e-3, "fp16": 5e-3}
 @pytest.fixture(autouse=True)
 def private_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("NDTORCH_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setattr(ct, "_SHIPPED", str(tmp_path / "shipped.json"))
+    monkeypatch.setattr(ct.TABLE, "shipped_path", str(tmp_path / "shipped.json"))
     c = torch.backends.cudnn
     saved = (c.deterministic, c.benchmark, c.allow_tf32)
     c.deterministic, c.benchmark = True, False
@@ -65,10 +65,10 @@ def test_saved_and_found_again():
     torch.backends.cudnn.allow_tf32 = False
     y1 = conv.conv_nd(x, w)
     y1.sum().backward()
-    with open(ct.cache_path()) as f:
+    with open(ct.TABLE.path()) as f:
         saved = json.load(f)["devices"]
     (device_key, entries), = saved.items()
-    assert device_key == ct._device_key(0)
+    assert device_key == ct.TABLE.device(0)
     assert {k.split()[0] for k in entries} == {"forward", "input_grad", "weight_grad"}
     for e in entries.values():
         assert e["ms"] <= e["baseline_ms"] and (e["plan"] is None or {"engine", "knobs", "name"} <= set(e["plan"])
@@ -89,10 +89,10 @@ def test_shipped_table_used_without_measuring(tmp_path, monkeypatch):
     torch.backends.cudnn.allow_tf32 = False
     layers = tune.omnipose_layers(2, 2, 16, nbase=(8, 16))
     tune.tune_layers(layers, ["exact"], log=None)
-    with open(ct.cache_path()) as f:
-        entries = json.load(f)["devices"][ct._device_key(0)]
-    other_version = ct._gpu_prefix(0) + "cudnn 1"
-    with open(ct._SHIPPED, "w") as f:
+    with open(ct.TABLE.path()) as f:
+        entries = json.load(f)["devices"][ct.TABLE.device(0)]
+    other_version = ct.TABLE.gpu(0) + " cudnn 1"
+    with open(ct.TABLE.shipped_path, "w") as f:
         json.dump({"version": 1, "devices": {other_version: entries}}, f)
     monkeypatch.setenv("NDTORCH_CACHE_DIR", str(tmp_path / "empty"))
     monkeypatch.setenv("NDTORCH_TUNE", "0")
@@ -172,7 +172,7 @@ def test_stale_entry_for_no_gradient_forward_does_not_skip_measuring():
     key = ct.problem_key("forward", "exact", True, x.shape, w.shape, (0,) * 3, (1,) * 3)
     g, *_ = ct._graph(0, "forward", torch.float32, "exact", True, x.shape, w.shape, (0,) * 3, (1,) * 3)
     stale = {"plan": ct._plan_config(g, 0), "ms": 1.0, "baseline_ms": 1.0, "kernels": 0}   # older candidate set
-    ct._write_entries(ct.cache_path(), ct._device_key(0), {key: stale})
+    _saved.write(ct.TABLE.path(), ct.TABLE.device(0), {key: stale})
     with torch.no_grad():
         assert ct.forward_if_known(x, w, None, (0,) * 3, (1,) * 3) is not None
     assert not ct._RUNNERS and not ct._CALL

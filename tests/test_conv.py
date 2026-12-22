@@ -131,7 +131,7 @@ def test_4d_all_pytorch_plan_is_native_ops():
 def test_plan_selects_own_kernels_on_mps():
     if GPU != "mps":
         pytest.skip("Apple GPU rules")
-    x, w = make(3, 32, 32, 3)  # 9^3: weight grad planned as metal/shifted on Apple GPUs
+    x, w = make(3, 32, 32, 3)  # 9^3: the weight gradient runs on Metal on Apple GPUs
     x = torch.randn(2, 32, 32, 32, 32, device=GPU).requires_grad_()
     w = (torch.randn(32, 32, 3, 3, 3, device=GPU) * 0.05).requires_grad_()
     y = ndtorch.conv_nd(x, w, None, 1, 1)
@@ -144,14 +144,12 @@ def test_plan_selects_own_kernels_on_mps():
 
 @pytest.mark.parametrize("nd", [2, 3, 4])
 def test_without_a_gradient_no_plan_is_made(nd, monkeypatch):
-    """conv_nd skips planning when nothing will be differentiated and runs PyTorch's forward. Every
-    fixed plan's forward is PyTorch's, so then the result is bit-identical; a measured cuDNN plan
-    (CUDA, ndtorch.cudnn_tuned) may run another forward kernel, equal to rounding."""
+    """conv_nd skips planning when nothing will be differentiated: it runs the forward of a plan saved earlier, or
+    PyTorch's. On CUDA those can be different kernels, equal to rounding."""
     dev = GPU or "cpu"
     x, w = torch.randn(2, 32, *(32,) * nd, device=dev), torch.randn(32, 32, *(3,) * nd, device=dev) * 0.05
     forward = cv.conv_plan(cv.ConvSpec.of(x, w, (1,) * nd, (1,) * nd))[0]
-    assert forward in ("torch", "cudnn")
-    same = torch.equal if forward == "torch" else (lambda a, b: rel(a, b) < 1e-5)
+    same = (lambda a, b: rel(a, b) < 1e-5) if forward == "cudnn" else torch.equal
     wg = w.clone().requires_grad_()
     planned = ndtorch.conv_nd(x, wg, None, 1, 1).detach()
     monkeypatch.setattr(cv, "_plan_for", lambda *key: pytest.fail("planned a pass that has no backward"))
@@ -171,33 +169,42 @@ def test_autocast_dtype(device):
     assert y.dtype == y_ref.dtype
 
 
-def test_force_reaches_conv_nd():
+@pytest.fixture
+def own(monkeypatch):
+    """An implementation that counts as ndtorch's own (its name does not start with "torch"), on any device."""
+    from ndtorch.dispatch import always
+    monkeypatch.setitem(cv.conv_forward.impls, "own", (cv.forward_torch, always))
+    monkeypatch.setitem(cv.conv_weight_grad.impls, "own", (cv.weight_grad_torch, always))
+    return "own"
+
+
+def test_force_reaches_conv_nd(own):
     from ndtorch.dispatch import force
     x, w = make(2, 4, 4, 3, device="cpu")
     x.requires_grad_()
-    with force("conv_weight_grad", "shifted"):
+    with force("conv_weight_grad", own):
         y = ndtorch.conv_nd(x, w.requires_grad_(), None, 1, 1)
     assert type(y.grad_fn).__name__ == "_ConvNdBackward"
 
 
-def test_double_backward_through_own_kernels_raises():
+def test_double_backward_through_own_kernels_raises(own):
     """A ndtorch backward kernel records no graph: create_graph=True must fail loudly, not drop the term."""
     from ndtorch.dispatch import force
     x, w = make(2, 4, 4, 3, device="cpu")
     x.requires_grad_(); w.requires_grad_()
-    with force("conv_weight_grad", "shifted"):
+    with force("conv_weight_grad", own):
         y = ndtorch.conv_nd(x, w, None, 1, 1)
     (gx,) = torch.autograd.grad(y.square().sum(), x, create_graph=True)
     with pytest.raises(RuntimeError, match="once_differentiable"):
         gx.sum().backward()
 
 
-def test_double_backward_with_pytorch_backward_passes():
+def test_double_backward_with_pytorch_backward_passes(own):
     """Own forward, PyTorch backward passes: the backward is PyTorch ops, so second derivatives still match."""
     from ndtorch.dispatch import force
     x, w = make(2, 4, 4, 3, device="cpu")
     x.requires_grad_(); w.requires_grad_()
-    with force("conv_forward", "shifted"):
+    with force("conv_forward", own):
         y = ndtorch.conv_nd(x, w, None, 1, 1)
     assert type(y.grad_fn).__name__ == "_ConvNdBackward"
     (gx,) = torch.autograd.grad(y.square().sum(), x, create_graph=True)
@@ -262,13 +269,3 @@ def test_macs_without_tensor_ops_use_pytorch(nd, k, monkeypatch):
         assert rel(dw, cv.weight_grad_torch(c(x), c(g), (k,) * nd, p, d)) < 1e-4
     finally:
         cv.conv_plan.cache_clear()
-
-
-@pytest.mark.skipif(not (torch.backends.mps.is_available() and cv._metal.tensor_ops()), reason="needs Metal tensor operations")
-def test_apple_gpu_weight_grad_never_rests_on_bmm():
-    """Apple's bmm varied from run to run inside training steps, so 3D plans use the Metal kernel."""
-    from ndtorch import conv as C
-    for c_in, k in ((1, 3), (2, 3), (32, 1), (64, 1), (32, 3)):
-        x = torch.randn(2, c_in, 24, 24, 24, device="mps")
-        plan = C.conv_plan(C.ConvSpec.of(x, torch.empty(16, c_in, k, k, k), (k // 2,) * 3, (1,) * 3))
-        assert plan[2] == "metal", (c_in, k, plan)
