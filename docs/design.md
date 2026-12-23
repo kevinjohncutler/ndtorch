@@ -82,3 +82,6 @@ tensors. `BatchNormNd` avoids the faulty kernel, and `bench/repro_mps_var.py` re
   4090 this took a step from 73.6 to 47.9 ms.
 - **With `torch.compile`, pass `options={"layout_optimization": False}`.** Otherwise it moves 2D inference to
   channels-last, which is slower in fp32.
+- **If compiling a 3D network fails with an `InductorError` such as `AssertionError: 256 v.s. 64`**, add
+  `"triton.mix_order_reduction": False` to those options. This is a bug in PyTorch 2.15: its compiler fuses two batch-norm
+  sums of different layouts, then fails its own check.

@@ -66,7 +66,8 @@ def test_mixed_precision_is_close_to_full():
     assert out.dtype == torch.float16 and (b.grad.float() / 1024 - a.grad).norm() < 0.01 * a.grad.norm()
 
 
-def test_gradients_repeat():
+def test_gradients_repeat(monkeypatch):
+    monkeypatch.setattr(torch.backends.cudnn, "deterministic", True)      # else cuDNN's 3D input gradient varies
     net = ndtorch.fuse(ndtorch.convert(nn.Sequential(block(3, c=(8, 8)), block(3, c=(8, 4))))).to(DEV)
     x = torch.randn(2, 8, 20, 20, 20, device=DEV)
 
