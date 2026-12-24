@@ -85,6 +85,7 @@ def _runnable(names) -> bool:
     return all(name in op.impls for name, op in zip(names, _ops()))
 
 
+@torch.compiler.disable       # called while a model is traced, the compiler would trace the timing code too
 def measure(spec) -> dict:
     """Time every pass; {'plan': names, 'ms': their times, 'default_ms': the default plan's}."""
     from . import rules
