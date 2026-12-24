@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import re
 import subprocess
+import warnings
 
 import torch
 
@@ -43,10 +44,25 @@ def cudnn_version() -> int:
 
 @functools.cache
 def has_triton() -> bool:
+    """Whether Triton kernels can run, not only be imported.
+
+    PyTorch's Linux wheels bring Triton along, but its first launch compiles a small C file, which needs a C compiler and
+    the headers of this Python. Where one of them is missing, that launch raises, so start Triton here once and let the
+    callers use PyTorch's own operators instead."""
     try:
         import triton  # noqa: F401
-        return True
+        from triton.runtime import driver
     except ImportError:
+        return False
+    if not torch.cuda.is_available():
+        return True
+    try:
+        driver.active.get_current_device()
+        return True
+    except Exception as exc:
+        warnings.warn(f"Triton cannot start ({type(exc).__name__}), so PyTorch's own operators run instead of the faster "
+                      "kernels. Triton needs a C compiler and the Python headers, for example: apt install gcc python3-dev",
+                      stacklevel=2)
         return False
 
 

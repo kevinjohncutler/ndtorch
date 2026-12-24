@@ -22,6 +22,7 @@ import math
 
 import torch
 
+from . import _platform
 from .conv import _geometry
 
 
@@ -92,13 +93,7 @@ def weight_grad_triton(x, grad_out, kernel_size, padding=0, dilation=1, config=N
 
 
 def available(x) -> bool:
-    if x.device.type != "cuda":
-        return False
-    try:
-        import triton  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return x.device.type == "cuda" and _platform.has_triton()
 
 
 # ------------------------------------------------------------------------------------------

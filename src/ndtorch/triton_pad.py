@@ -24,6 +24,8 @@ import os
 
 import torch
 
+from . import _platform
+
 # NDTORCH_TRITON_PAD=0 keeps the torch implementations (for A/B timing)
 _ENABLED = os.environ.get("NDTORCH_TRITON_PAD", "1") != "0"
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
@@ -33,11 +35,7 @@ ELEMENTS = 2048          # elements per program
 
 @functools.cache
 def _has_triton():
-    try:
-        import triton  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return _platform.has_triton()
 
 
 @functools.cache

@@ -22,6 +22,8 @@ import math
 
 import torch
 
+from . import _platform
+
 MAX_ND = 3
 DEFAULT_CONFIG = (64, 128, 16, 8, 3)     # (BO, BQ, BK, warps, stages)
 
@@ -116,11 +118,7 @@ def supports(x, weight, padding=0, dilation=1) -> bool:
 
 @functools.cache
 def _has_triton():
-    try:
-        import triton  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    return _platform.has_triton()
 
 
 def forward(x, weight, bias=None, padding=0, dilation=1, config=None, precision="ieee"):
